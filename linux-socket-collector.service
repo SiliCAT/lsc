@@ -1,0 +1,23 @@
+[Unit]
+Description=Linux Socket Collector
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/linux-socket-collector
+Restart=on-failure
+RestartSec=5s
+MemoryMax=128M
+TasksMax=16
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+UMask=0077
+StateDirectory=linux-socket-collector
+StateDirectoryMode=0700
+RuntimeDirectory=linux-socket-collector
+RuntimeDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

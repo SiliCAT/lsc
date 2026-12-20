@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Linux Socket Collector: local, best-effort UDP flight recorder."""
+import argparse
+from collections import Counter, deque
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import struct
+import time
+import tomllib
+
+VERSION = "0.0.1"
+MIB = 1024 * 1024
+PROC = Path("/proc")
+CGROUP = Path("/sys/fs/cgroup")
+SEGMENT = re.compile(r"[0-9]{12}\.jsonl")
+MEM_FIELDS = ("r", "rb", "t", "tb", "f", "w", "o", "bl", "d")
+COUNTERS = (
+    "socket_samples", "resource_samples", "missed_deadlines", "netlink_errors",
+    "process_read_errors", "resource_read_errors", "storage_errors",
+    "records_dropped", "segments_pruned", "status_errors",
+)
+
+
+def json_bytes(record):
+    return (json.dumps(record, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
+
+
+def load_config(path):
+    with path.open("rb") as f:
+        config = tomllib.load(f)
+    defaults = {
+        "collector": {"socket_interval_ms": 200, "resource_interval_ms": 1000,
+                      "status_interval_ms": 5000},
+        "storage": {"max_bytes": 512 * MIB, "segment_bytes": 8 * MIB,
+                    "min_free_bytes": 256 * MIB, "flush_interval_ms": 5000},
+    }
+    for section, values in defaults.items():
+        supplied = config.get(section, {})
+        if not isinstance(supplied, dict) or supplied.keys() - values.keys():
+            raise ValueError(f"invalid [{section}] settings")
+        values.update(supplied)
+        for key, value in values.items():
+            minimum = 0 if key == "min_free_bytes" else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{section}.{key}: expected integer >= {minimum}")
+    s = defaults["storage"]
+    if s["segment_bytes"] > s["max_bytes"]:
+        raise ValueError("segment_bytes exceeds max_bytes")
+    targets = config.get("targets", [])
+    if not isinstance(targets, list):
+        raise ValueError("targets must be an array of tables")
+    for target in targets:
+        if (not isinstance(target, dict) or target.keys() - {"name", "comm", "exe_prefix"}
+                or not all(isinstance(v, str) and v for v in target.values())
+                or "name" not in target or not ({"comm", "exe_prefix"} & target.keys())):
+            raise ValueError("target needs name and comm or exe_prefix")
+    if config.keys() - {"collector", "storage", "targets"}:
+        raise ValueError("unknown configuration section")
+    return defaults | {"targets": targets}
+
+
+# Persistent storage: one startup scan, one writer, logical byte accounting.
+class SegmentStore:
+    def __init__(self, directory, config, counts):
+        self.directory = directory
+        self.config = config
+        self.counts = counts
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.file = None
+        self.active_size = 0
+        self.closed = deque()
+        self.total = 0
+        self.paused = None
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            paths = sorted(directory.iterdir())
+            for path in paths:
+                if SEGMENT.fullmatch(path.name):
+                    info = path.lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        self.closed.append((path, info.st_size))
+                        self.total += info.st_size
+            # Include occupied non-regular names in the numbering, but never delete them.
+            self.number = 1 + max((int(p.stem) for p in paths
+                                   if SEGMENT.fullmatch(p.name)), default=0)
+            self.make_room(0)
+            self.check_space()
+        except BaseException:
+            os.close(self.lock)
+            raise
+
+    @property
+    def segments(self):
+        return len(self.closed) + (self.file is not None)
+
+    def check_space(self):
+        try:
+            info = os.statvfs(self.directory)
+            paused = info.f_bavail * info.f_frsize < self.config["min_free_bytes"]
+        except OSError:
+            self.counts["storage_errors"] += 1
+            paused = True
+        if paused != self.paused:
+            logging.info("persistent storage %s", "paused" if paused else "available")
+        self.paused = paused
+
+    def make_room(self, size):
+        while self.total + size > self.config["max_bytes"]:
+            if not self.closed:
+                return False
+            path, length = self.closed[0]
+            try:
+                # Never follow or delete a substituted symlink.
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise OSError("segment is not a regular file")
+                path.unlink()
+            except OSError:
+                self.counts["storage_errors"] += 1
+                return False
+            self.closed.popleft()
+            self.total -= length
+            self.counts["segments_pruned"] += 1
+        return True
+
+    def rotate(self):
+        if self.file is not None:
+            self.file.close()  # a flush failure is fatal: accounting may be uncertain
+            self.closed.append((self.active_path, self.active_size))
+            self.file = None
+            self.active_size = 0
+
+    def append(self, record):
+        data = json_bytes(record)
+        size = len(data)
+        if self.paused or size > self.config["segment_bytes"]:
+            self.counts["records_dropped"] += 1
+            return
+        try:
+            if self.active_size + size > self.config["segment_bytes"]:
+                self.rotate()
+            if not self.make_room(size):
+                self.counts["records_dropped"] += 1
+                return
+            if self.file is None:
+                if self.number > 999999999999:
+                    raise OSError("segment number exhausted")
+                self.active_path = self.directory / f"{self.number:012d}.jsonl"
+                self.file = self.active_path.open("xb")
+                self.number += 1
+            if self.file.write(data) != size:
+                raise OSError("short segment write")
+            self.total += size
+            self.active_size += size
+        except OSError:
+            self.counts["storage_errors"] += 1
+            self.counts["records_dropped"] += 1
+            raise
+
+    def flush(self):
+        if self.file is not None:
+            try:
+                self.file.flush()
+            except OSError:
+                self.counts["storage_errors"] += 1
+                raise
+
+    def close(self):
+        try:
+            self.rotate()
+        finally:
+            os.close(self.lock)
+
+
+# Native Linux inet_diag protocol.
+class NetlinkError(OSError):
+    pass
+
+
+def align4(n):
+    return (n + 3) & ~3
+
+
+def decode_socket(payload, family):
+    if len(payload) < 72 or payload[0] != family:
+        raise NetlinkError("invalid inet_diag_msg")
+    port, peer_port = struct.unpack_from("!HH", payload, 4)
+    length = 4 if family == socket.AF_INET else 16
+    ifindex, c0, c1 = struct.unpack_from("=III", payload, 40)
+    _, recv_q, send_q, uid, inode = struct.unpack_from("=IIIII", payload, 52)
+    row = {
+        "family": family, "local": socket.inet_ntop(family, payload[8:8 + length]),
+        "port": port, "peer": socket.inet_ntop(family, payload[24:24 + length]),
+        "peer_port": peer_port, "ifindex": ifindex, "uid": uid, "inode": inode,
+        "cookie": [c0, c1], "recv_q": recv_q, "send_q": send_q,
+    }
+    offset = 72
+    while offset < len(payload):
+        if len(payload) - offset < 4:
+            raise NetlinkError("short attribute")
+        n, kind = struct.unpack_from("=HH", payload, offset)
+        if n < 4 or offset + align4(n) > len(payload):
+            raise NetlinkError("invalid attribute length")
+        if kind & 0x3fff == 7:
+            size = n - 4
+            if size % 4:
+                raise NetlinkError("unaligned skmeminfo")
+            fields = min(size // 4, len(MEM_FIELDS))
+            row["skmem"] = dict(zip(MEM_FIELDS, struct.unpack_from(
+                f"={fields}I", payload, offset + 4)))
+        offset += align4(n)
+    return row
+
+
+class NetlinkProvider:
+    def __init__(self, timeout=0.15):
+        self.fd = None
+        self.sequence = 0
+        self.timeout = timeout
+
+    def close(self):
+        if self.fd is not None:
+            self.fd.close()
+            self.fd = None
+
+    def dump_family(self, family):
+        self.sequence = (self.sequence + 1) & 0xffffffff
+        seq = self.sequence
+        request = struct.pack("=BBBBI", family, socket.IPPROTO_UDP, 1 << 6, 0, 0xffffffff)
+        request += bytes(40) + struct.pack("=II", 0xffffffff, 0xffffffff)
+        header = struct.pack("=IHHII", 16 + len(request), 20, 0x301, seq, 0)
+        self.fd.settimeout(self.timeout)
+        self.fd.sendto(header + request, (0, 0))
+        deadline = time.monotonic() + self.timeout
+        rows = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NetlinkError("dump deadline")
+            self.fd.settimeout(remaining)
+            data, _, flags, sender = self.fd.recvmsg(1024 * 1024)
+            if flags & socket.MSG_TRUNC or sender[0] != 0 or not data:
+                raise NetlinkError("truncated or non-kernel dump")
+            offset = 0
+            while offset < len(data):
+                if len(data) - offset < 16:
+                    raise NetlinkError("short message")
+                n, kind, flags, actual_seq, _ = struct.unpack_from("=IHHII", data, offset)
+                if n < 16 or offset + align4(n) > len(data) or actual_seq != seq:
+                    raise NetlinkError("invalid message boundary or sequence")
+                if flags & 0x10:
+                    raise NetlinkError("dump interrupted")
+                payload = data[offset + 16:offset + n]
+                if kind in (2, 3):
+                    if (payload and len(payload) < 4) or (kind == 2 and len(payload) < 4):
+                        raise NetlinkError("short error message")
+                    error = struct.unpack_from("=i", payload)[0] if payload else 0
+                    if error:
+                        raise NetlinkError(f"kernel error {error}")
+                    if kind == 3:
+                        return rows
+                elif kind == 20:
+                    rows.append(decode_socket(payload, family))
+                else:
+                    raise NetlinkError(f"unexpected message type {kind}")
+                offset += align4(n)
+
+    def collect(self):
+        try:
+            if self.fd is None:
+                self.fd = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4)
+                self.fd.bind((0, 0))
+            return self.dump_family(socket.AF_INET) + self.dump_family(socket.AF_INET6)
+        except OSError:
+            self.close()
+            raise
+
+
+# Process association and resource snapshots.
+def read_stat(path):
+    raw = path.read_text()
+    end = raw.rindex(")")
+    fields = raw[end + 2:].split()
+    return {
+        "pid": int(raw.split(" ", 1)[0]), "comm": raw[raw.index("(") + 1:end],
+        "state": fields[0], "utime": int(fields[11]), "stime": int(fields[12]),
+        "starttime": int(fields[19]),
+    }
+
+
+def discover(targets, netns, counts):
+    found = {}
+    if not targets:
+        return found
+    for path in PROC.iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            comm = (path / "comm").read_text().rstrip("\n")
+            labels = [t["name"] for t in targets if t.get("comm") == comm]
+            if any("exe_prefix" in t for t in targets):
+                try:
+                    exe = os.readlink(path / "exe")
+                    labels += [t["name"] for t in targets
+                               if "exe_prefix" in t and exe.startswith(t["exe_prefix"])]
+                except OSError:
+                    counts["process_read_errors"] += 1
+            if not labels or os.readlink(path / "ns/net") != netns:
+                continue
+            proc = read_stat(path / "stat")
+            proc["targets"] = sorted(set(labels))
+            found[proc["pid"]] = proc
+        except (OSError, ValueError, IndexError):
+            counts["process_read_errors"] += 1
+    return found
+
+
+def fd_owners(processes, counts):
+    result = {}
+    for pid, known in processes.items():
+        path = PROC / str(pid)
+        try:
+            current = read_stat(path / "stat")
+            if current["starttime"] != known["starttime"]:
+                continue
+            owner = {"pid": pid, "starttime": current["starttime"],
+                     "targets": known["targets"]}
+            for fd in (path / "fd").iterdir():
+                try:
+                    link = os.readlink(fd)
+                    if link.startswith("socket:[") and link.endswith("]"):
+                        inode = int(link[8:-1])
+                        owners = result.setdefault(inode, [])
+                        if owner not in owners:
+                            owners.append(owner)
+                except (OSError, ValueError):
+                    counts["process_read_errors"] += 1
+        except (OSError, ValueError, IndexError):
+            counts["process_read_errors"] += 1
+    return result
+
+
+def read_optional(path, counts):
+    try:
+        return path.read_text().rstrip("\n")
+    except OSError:
+        counts["resource_read_errors"] += 1
+        return None
+
+
+def read_cgroup(path, counts):
+    raw = read_optional(path / "cgroup", counts)
+    result = {"cgroup": raw}
+    if raw is None:
+        return result
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            root = CGROUP / line[3:].lstrip("/")
+            # Namespace-relative cgroup paths that escape the mount are not usable.
+            if ".." in root.parts:
+                break
+            result["cgroup_v2"] = {}
+            for name in ("cpu.stat", "cpu.max", "memory.current", "memory.max",
+                         "memory.events", "memory.swap.current", "memory.swap.max"):
+                value = read_optional(root / name, counts)
+                if value is not None:
+                    result["cgroup_v2"][name] = value
+            break
+    return result
+
+
+def process_resources(processes, counts):
+    rows = []
+    for pid, known in processes.items():
+        path = PROC / str(pid)
+        try:
+            row = read_stat(path / "stat")
+            if row["starttime"] != known["starttime"]:
+                continue
+            row["targets"] = known["targets"]
+            status = read_optional(path / "status", counts)
+            if status is not None:
+                row["status"] = dict(line.split(":", 1) for line in status.splitlines()
+                                     if line.startswith(("VmRSS:", "VmHWM:", "Threads:")))
+                row["status"] = {k: v.strip() for k, v in row["status"].items()}
+            try:
+                row["fd_count"] = sum(1 for _ in (path / "fd").iterdir())
+            except OSError:
+                counts["process_read_errors"] += 1
+            row.update(read_cgroup(path, counts))
+            rows.append(row)
+        except (OSError, ValueError, IndexError):
+            counts["process_read_errors"] += 1
+    return rows
+
+
+def system_resources(counts):
+    result = {}
+    for name in ("stat", "meminfo", "net/snmp", "net/sockstat", "net/sockstat6",
+                 "pressure/cpu", "pressure/memory", "pressure/io"):
+        value = read_optional(PROC / name, counts)
+        if value is not None:
+            result[name] = value
+    result.update(read_cgroup(PROC / "self", counts))
+    return result
+
+
+def socket_key(row):
+    return (*row["cookie"], row["inode"])
+
+
+def owner_key(owner):
+    return owner["pid"], owner["starttime"]
+
+
+def socket_events(previous, current):
+    for key, row in current.items():
+        old = previous.get(key)
+        if old is None:
+            yield "socket_discovered", row
+        old_owners = {owner_key(o) for o in old["owners"]} if old else set()
+        if any(owner_key(o) not in old_owners for o in row["owners"]):
+            yield "socket_associated", row
+    for key in previous.keys() - current.keys():
+        yield "socket_disappeared", previous[key]
+
+
+# Absolute-deadline single-thread scheduler.
+def next_deadline(deadline, period, now):
+    steps = max(1, (now - deadline) // period + 1)
+    return deadline + steps * period, steps - 1
+
+
+class Collector:
+    def __init__(self, config, store, runtime, counts):
+        self.config = config
+        self.store = store
+        self.runtime = runtime
+        self.counts = counts
+        self.provider = NetlinkProvider()
+        self.boot_id = (PROC / "sys/kernel/random/boot_id").read_text().strip()
+        self.netns = os.readlink(PROC / "self/ns/net")
+        self.started = time.monotonic_ns()
+        self.processes = {}
+        self.previous = {}
+        self.running = True
+        self.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def emit(self, kind, **fields):
+        self.store.append({
+            "type": kind, "schema": 1, "monotonic_ns": time.monotonic_ns(),
+            "realtime_ns": time.time_ns(), "boot_id": self.boot_id,
+            "netns": self.netns, **fields,
+        })
+
+    def resources(self):
+        self.processes = discover(self.config["targets"], self.netns, self.counts)
+        self.emit("process", processes=process_resources(self.processes, self.counts))
+        self.emit("system", resources=system_resources(self.counts))
+        self.counts["resource_samples"] += 1
+
+    def sockets(self):
+        try:
+            rows = self.provider.collect()
+        except OSError:
+            self.counts["netlink_errors"] += 1
+            return
+        owners = fd_owners(self.processes, self.counts)
+        current = {}
+        for row in rows:
+            row["owners"] = owners.get(row["inode"], [])
+            current[socket_key(row)] = row
+        for event, row in socket_events(self.previous, current):
+            self.emit("event", event=event, socket=row)
+        self.emit("socket", sockets=rows)
+        self.previous = current
+        self.counts["socket_samples"] += 1
+
+    def status(self, state="running"):
+        status = {
+            "schema": 1, "version": VERSION, "state": state, "pid": os.getpid(),
+            "boot_id": self.boot_id, "netns": self.netns,
+            "monotonic_ns": time.monotonic_ns(), "realtime_ns": time.time_ns(),
+            "uptime_seconds": (time.monotonic_ns() - self.started) / 1e9,
+            "collector_cpu_seconds": time.process_time(),
+            "storage_bytes": self.store.total, "segments": self.store.segments,
+            "storage_paused": self.store.paused, **self.counts,
+        }
+        try:
+            temp = self.runtime / "status.json.tmp"
+            temp.write_bytes(json_bytes(status))
+            temp.replace(self.runtime / "status.json")
+        except OSError:
+            self.counts["status_errors"] += 1
+
+    def maintenance(self):
+        self.store.check_space()
+        self.status()
+
+    def stop(self, *_):
+        self.running = False
+
+    def run(self):
+        signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGINT, self.stop)
+        c = self.config["collector"]
+        tasks = [
+            (self.resources, c["resource_interval_ms"]),
+            (self.sockets, c["socket_interval_ms"]),
+            (self.store.flush, self.config["storage"]["flush_interval_ms"]),
+            (self.maintenance, c["status_interval_ms"]),
+        ]
+        periods = [interval * 1_000_000 for _, interval in tasks]
+        deadlines = [time.monotonic_ns()] * len(tasks)
+        self.emit("collector", event="start", version=VERSION,
+                  pid=os.getpid(), clock_ticks=os.sysconf("SC_CLK_TCK"),
+                  page_size=os.sysconf("SC_PAGE_SIZE"))
+        logging.info("LSC %s started in %s", VERSION, self.netns)
+        try:
+            while self.running:
+                for i, (task, _) in enumerate(tasks):
+                    if not self.running:
+                        break
+                    if time.monotonic_ns() >= deadlines[i]:
+                        task()
+                        deadlines[i], missed = next_deadline(
+                            deadlines[i], periods[i], time.monotonic_ns())
+                        self.counts["missed_deadlines"] += missed
+                delay = min(deadlines) - time.monotonic_ns()
+                if self.running and delay > 0:
+                    time.sleep(min(delay / 1e9, 0.2))
+            self.emit("collector", event="stop")
+            self.store.flush()
+            self.status("stopped")
+            logging.info("LSC stopped")
+        finally:
+            self.provider.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--config", type=Path,
+                        default=Path("/etc/linux-socket-collector/config.toml"))
+    parser.add_argument("--state-dir", type=Path,
+                        default=Path("/var/lib/linux-socket-collector"))
+    parser.add_argument("--runtime-dir", type=Path,
+                        default=Path("/run/linux-socket-collector"))
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    os.umask(0o077)
+    counts = Counter(dict.fromkeys(COUNTERS, 0))
+    try:
+        config = load_config(args.config)
+        store = SegmentStore(args.state_dir, config["storage"], counts)
+        try:
+            Collector(config, store, args.runtime_dir, counts).run()
+        finally:
+            store.close()
+    except (OSError, ValueError) as error:
+        logging.error("LSC stopped on error: %s", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

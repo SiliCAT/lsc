@@ -1,0 +1,16 @@
+[collector]
+socket_interval_ms = 200
+resource_interval_ms = 1000
+status_interval_ms = 5000
+
+[storage]
+max_bytes = 536870912
+segment_bytes = 8388608
+min_free_bytes = 268435456
+flush_interval_ms = 5000
+
+# Exact comm (Linux task name, generally <= 15 bytes) OR executable prefix.
+# Delete this table for socket-only discovery without target associations.
+[[targets]]
+name = "hysteria"
+comm = "hysteria"
